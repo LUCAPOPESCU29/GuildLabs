@@ -1,25 +1,27 @@
 /**
- * Server-only Groq client with automatic API-key rotation.
+ * Server-only AI client for Construct (Groq primary pool + Gemini fallback).
  *
  * Groq's free tier caps tokens per day per key, so a single key dies partway
- * through a busy day. This module holds a pool of keys and moves to the next
- * one the moment a key reports a rate limit, remembering how long that key is
- * out for. Cooldowns live in module memory, which on serverless means "for the
- * life of this instance" — a cold start simply re-probes, costing one cheap
- * 429 (~200ms) before moving on.
+ * through a busy day. This module holds a pool of Groq keys and rotates the
+ * moment one reports a rate limit. When every Groq key is exhausted (or none
+ * are set), it seamlessly fails over to Google Gemini (`GEMINI_API_KEY` /
+ * `GEMINI_API_KEYS`) so prepaid/credit balance extends server-builder capacity.
  *
- * Groq is OpenAI-compatible, so this is a thin fetch wrapper with a timeout and
- * a retry. It throws typed `GroqError`s the route handlers turn into the
- * `ConstructError` shape the UI knows how to render.
+ * Cooldowns live in module memory, which on serverless means "for the life of
+ * this instance" — a cold start simply re-probes before moving on.
  */
 
 import "server-only";
 import { MODEL } from "./construct-ai";
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models";
+const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
 const TIMEOUT_MS = 20_000;
-/** Fallback cooldown when Groq doesn't tell us how long to wait. */
+/** Fallback cooldown when a provider doesn't tell us how long to wait. */
 const DEFAULT_COOLDOWN_MS = 60_000;
+/** Cooldown for 402 (prepay credits depleted / pending activation) so recovery is automatic. */
+const BILLING_COOLDOWN_MS = 5 * 60_000;
 /** Ceiling so a daily-limit response can't park a key for hours on end. */
 const MAX_COOLDOWN_MS = 30 * 60_000;
 
@@ -38,19 +40,34 @@ export class GroqError extends Error {
   }
 }
 
-// ── Key pool ────────────────────────────────────────────────────────────────
+// ── Key pools ───────────────────────────────────────────────────────────────
+
+function parseKeyList(raw: string): string[] {
+  const seen = new Set<string>();
+  return raw
+    .split(/[\s,]+/)
+    .map((k) => k.trim())
+    .filter((k) => k.length > 20 && !seen.has(k) && seen.add(k));
+}
 
 /**
  * Keys come from `GROQ_API_KEYS` (comma/space/newline separated) with
  * `GROQ_API_KEY` kept as the first entry for backwards compatibility.
  */
 function loadKeys(): string[] {
-  const raw = [process.env.GROQ_API_KEY ?? "", process.env.GROQ_API_KEYS ?? ""].join(",");
-  const seen = new Set<string>();
-  return raw
-    .split(/[\s,]+/)
-    .map((k) => k.trim())
-    .filter((k) => k.length > 20 && !seen.has(k) && seen.add(k));
+  return parseKeyList([process.env.GROQ_API_KEY ?? "", process.env.GROQ_API_KEYS ?? ""].join(","));
+}
+
+/** Optional Gemini fallback keys (`GEMINI_API_KEY` / `GEMINI_API_KEYS`). */
+function loadGeminiKeys(): string[] {
+  return parseKeyList(
+    [process.env.GEMINI_API_KEY ?? "", process.env.GEMINI_API_KEYS ?? ""].join(",")
+  );
+}
+
+function getGeminiModel(): string {
+  const raw = (process.env.GEMINI_MODEL ?? "").trim();
+  return raw || DEFAULT_GEMINI_MODEL;
 }
 
 type KeyState = {
@@ -63,21 +80,35 @@ type KeyState = {
 };
 
 const state = new Map<string, KeyState>();
-/** Rotating start offset so load spreads across keys instead of always hitting #1. */
+const geminiState = new Map<string, KeyState>();
+/** Rotating start offsets so load spreads across keys instead of always hitting #1. */
 let cursor = 0;
+let geminiCursor = 0;
 
-function stateFor(key: string): KeyState {
-  let s = state.get(key);
+function stateForMap(map: Map<string, KeyState>, key: string): KeyState {
+  let s = map.get(key);
   if (!s) {
     s = { cooldownUntil: 0, dead: false };
-    state.set(key, s);
+    map.set(key, s);
   }
   return s;
 }
 
-function isAvailable(key: string, now: number): boolean {
-  const s = stateFor(key);
+function stateFor(key: string): KeyState {
+  return stateForMap(state, key);
+}
+
+function geminiStateFor(key: string): KeyState {
+  return stateForMap(geminiState, key);
+}
+
+function isAvailableIn(map: Map<string, KeyState>, key: string, now: number): boolean {
+  const s = stateForMap(map, key);
   return !s.dead && s.cooldownUntil <= now;
+}
+
+function isAvailable(key: string, now: number): boolean {
+  return isAvailableIn(state, key, now);
 }
 
 /**
@@ -118,13 +149,14 @@ function parseCooldownMs(retryAfter: string | null, body: string): number {
 }
 
 export function isGroqConfigured(): boolean {
-  return loadKeys().length > 0;
+  return loadKeys().length > 0 || loadGeminiKeys().length > 0;
 }
 
 /** Diagnostics for the admin/status surfaces — never exposes key material. */
 export function groqPoolStatus() {
   const now = Date.now();
   const keys = loadKeys();
+  const gKeys = loadGeminiKeys();
   const orgs = new Set(keys.map((k) => stateFor(k).org).filter(Boolean));
   return {
     total: keys.length,
@@ -133,10 +165,19 @@ export function groqPoolStatus() {
     dead: keys.filter((k) => stateFor(k).dead).length,
     // Quota is per-org: N keys in 1 org share one budget and rotation won't help.
     knownOrgs: orgs.size,
+    gemini: {
+      total: gKeys.length,
+      available: gKeys.filter((k) => isAvailableIn(geminiState, k, now)).length,
+      cooling: gKeys.filter(
+        (k) => !geminiStateFor(k).dead && geminiStateFor(k).cooldownUntil > now
+      ).length,
+      dead: gKeys.filter((k) => geminiStateFor(k).dead).length,
+      model: getGeminiModel(),
+    },
   };
 }
 
-// ── Transport ───────────────────────────────────────────────────────────────
+// ── Groq transport ──────────────────────────────────────────────────────────
 
 async function once(
   messages: GroqMessage[],
@@ -194,7 +235,106 @@ async function once(
   return content;
 }
 
-async function attempt(
+// ── Gemini transport ────────────────────────────────────────────────────────
+
+function stripJsonFences(text: string): string {
+  const trimmed = text.trim();
+  const match = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return match ? match[1].trim() : trimmed;
+}
+
+async function onceGemini(
+  messages: GroqMessage[],
+  json: boolean,
+  signal: AbortSignal,
+  key: string
+): Promise<string> {
+  const model = getGeminiModel();
+  const systemText = messages
+    .filter((m) => m.role === "system")
+    .map((m) => m.content)
+    .join("\n\n");
+  const contents = messages
+    .filter((m) => m.role !== "system")
+    .map((m) => ({
+      role: m.role === "assistant" ? "model" : "user",
+      parts: [{ text: m.content }],
+    }));
+
+  const generationConfig: Record<string, unknown> = {
+    temperature: 0.7,
+    maxOutputTokens: 4096,
+    ...(json ? { responseMimeType: "application/json" } : {}),
+  };
+  // Keep 2.5 Flash fast and prevent hidden thinking tokens from truncating JSON.
+  if (/gemini-2\.5-flash/i.test(model)) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+
+  const res = await fetch(`${GEMINI_BASE_URL}/${encodeURIComponent(model)}:generateContent`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": key,
+    },
+    body: JSON.stringify({
+      ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+      contents,
+      generationConfig,
+    }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+
+    if (res.status === 429) {
+      const ms = parseCooldownMs(res.headers.get("retry-after"), body);
+      geminiStateFor(key).cooldownUntil = Date.now() + ms;
+      throw new GroqError(
+        "rate_limited",
+        `Gemini key rate-limited for ${Math.round(ms / 1000)}s`,
+        429
+      );
+    }
+    if (res.status === 402) {
+      // Prepayment credits depleted or pending activation — cool down rather
+      // than permanently killing the key so topping up recovers automatically.
+      geminiStateFor(key).cooldownUntil = Date.now() + BILLING_COOLDOWN_MS;
+      throw new GroqError("rate_limited", "Gemini prepayment credits exhausted (402)", 402);
+    }
+    if (res.status === 401 || res.status === 403) {
+      geminiStateFor(key).dead = true;
+      throw new GroqError("upstream", `Gemini rejected a key (${res.status})`, res.status);
+    }
+
+    throw new GroqError(
+      "upstream",
+      `Gemini responded ${res.status}${body ? `: ${body.slice(0, 200)}` : ""}`,
+      res.status
+    );
+  }
+
+  const data = (await res.json()) as {
+    candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[];
+  };
+  const parts = data.candidates?.[0]?.content?.parts ?? [];
+  const raw = parts
+    .filter((p) => !p.thought && typeof p.text === "string")
+    .map((p) => p.text)
+    .join("");
+  const content = json ? stripJsonFences(raw) : raw;
+  if (!content) throw new GroqError("upstream", "Gemini returned an empty response.");
+  return content;
+}
+
+async function attemptWith(
+  fn: (
+    messages: GroqMessage[],
+    json: boolean,
+    signal: AbortSignal,
+    key: string
+  ) => Promise<string>,
   messages: GroqMessage[],
   json: boolean,
   key: string
@@ -202,7 +342,7 @@ async function attempt(
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
   try {
-    return await once(messages, json, ctrl.signal, key);
+    return await fn(messages, json, ctrl.signal, key);
   } catch (e) {
     if (e instanceof DOMException && e.name === "AbortError") {
       throw new GroqError("timeout", "The model took too long to respond.");
@@ -213,33 +353,32 @@ async function attempt(
   }
 }
 
-/**
- * Call Groq, rotating through the key pool.
- *
- * A rate-limited or rejected key is skipped and the next one tried immediately,
- * so a user only sees an error once *every* key is exhausted. Transient 5xx and
- * timeouts get one retry on the same key before moving on.
- */
-export async function callGroq(
+async function callPool(
+  keys: string[],
+  poolState: Map<string, KeyState>,
+  getCursor: () => number,
+  setCursor: (next: number) => void,
+  fn: (
+    messages: GroqMessage[],
+    json: boolean,
+    signal: AbortSignal,
+    key: string
+  ) => Promise<string>,
   messages: GroqMessage[],
-  opts: { json?: boolean } = {}
+  json: boolean,
+  label: string
 ): Promise<string> {
-  const keys = loadKeys();
-  if (keys.length === 0) {
-    throw new GroqError("not_configured", "No Groq API keys are set.");
-  }
-
-  const json = !!opts.json;
   const now = Date.now();
+  const start = getCursor();
   // Start where we left off so traffic spreads rather than hammering key #1.
-  const ordered = keys.map((_, i) => keys[(cursor + i) % keys.length]);
-  const usable = ordered.filter((k) => isAvailable(k, now));
+  const ordered = keys.map((_, i) => keys[(start + i) % keys.length]);
+  const usable = ordered.filter((k) => isAvailableIn(poolState, k, now));
   // If everything is cooling down, still try them all — a cooldown is an
   // estimate, and being wrong is cheaper than refusing to serve the request.
-  const candidates = usable.length ? usable : ordered.filter((k) => !stateFor(k).dead);
+  const candidates = usable.length ? usable : ordered.filter((k) => !stateForMap(poolState, k).dead);
 
   if (candidates.length === 0) {
-    throw new GroqError("rate_limited", "All Groq keys are rate-limited or invalid.", 429);
+    throw new GroqError("rate_limited", `All ${label} keys are rate-limited or invalid.`, 429);
   }
 
   let lastError: unknown = null;
@@ -247,8 +386,8 @@ export async function callGroq(
   for (let i = 0; i < candidates.length; i++) {
     const key = candidates[i];
     try {
-      const out = await attempt(messages, json, key);
-      cursor = (keys.indexOf(key) + 1) % keys.length;
+      const out = await attemptWith(fn, messages, json, key);
+      setCursor((keys.indexOf(key) + 1) % keys.length);
       return out;
     } catch (e) {
       lastError = e;
@@ -262,8 +401,8 @@ export async function callGroq(
         (e.kind === "timeout" || (e.kind === "upstream" && (e.status ?? 500) >= 500));
       if (transient) {
         try {
-          const out = await attempt(messages, json, key);
-          cursor = (keys.indexOf(key) + 1) % keys.length;
+          const out = await attemptWith(fn, messages, json, key);
+          setCursor((keys.indexOf(key) + 1) % keys.length);
           return out;
         } catch (e2) {
           lastError = e2;
@@ -278,5 +417,68 @@ export async function callGroq(
   }
 
   if (lastError instanceof GroqError) throw lastError;
-  throw new GroqError("upstream", "Every Groq key failed.", 502);
+  throw new GroqError("upstream", `Every ${label} key failed.`, 502);
+}
+
+/**
+ * Call Construct's AI provider pool: rotates through Groq keys first (free tier),
+ * and seamlessly falls over to Gemini keys (`GEMINI_API_KEY` / `GEMINI_API_KEYS`)
+ * when Groq keys are exhausted or unavailable.
+ */
+export async function callGroq(
+  messages: GroqMessage[],
+  opts: { json?: boolean } = {}
+): Promise<string> {
+  const groqKeys = loadKeys();
+  const geminiKeys = loadGeminiKeys();
+  if (groqKeys.length === 0 && geminiKeys.length === 0) {
+    throw new GroqError("not_configured", "No AI API keys are set.");
+  }
+
+  const json = !!opts.json;
+  let groqError: unknown = null;
+
+  if (groqKeys.length > 0) {
+    try {
+      return await callPool(
+        groqKeys,
+        state,
+        () => cursor,
+        (n) => {
+          cursor = n;
+        },
+        once,
+        messages,
+        json,
+        "Groq"
+      );
+    } catch (e) {
+      groqError = e;
+      // Don't fall over on a deterministic 400 bad-request from Groq.
+      const isBadRequest =
+        e instanceof GroqError && e.kind === "upstream" && e.status === 400;
+      if (geminiKeys.length === 0 || isBadRequest) {
+        throw e;
+      }
+    }
+  }
+
+  try {
+    return await callPool(
+      geminiKeys,
+      geminiState,
+      () => geminiCursor,
+      (n) => {
+        geminiCursor = n;
+      },
+      onceGemini,
+      messages,
+      json,
+      "Gemini"
+    );
+  } catch (e) {
+    if (e instanceof GroqError) throw e;
+    if (groqError instanceof GroqError) throw groqError;
+    throw e;
+  }
 }

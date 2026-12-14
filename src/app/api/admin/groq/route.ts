@@ -21,6 +21,8 @@ export async function GET() {
       env: {
         GROQ_API_KEY: (process.env.GROQ_API_KEY ?? "").length,
         GROQ_API_KEYS: (process.env.GROQ_API_KEYS ?? "").length,
+        GEMINI_API_KEY: (process.env.GEMINI_API_KEY ?? "").length,
+        GEMINI_API_KEYS: (process.env.GEMINI_API_KEYS ?? "").length,
       },
     },
     { headers: { "Cache-Control": "no-store" } }
