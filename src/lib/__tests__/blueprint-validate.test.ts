@@ -403,6 +403,28 @@ describe("validateBlueprint — emoji & channel config", () => {
     expect(ch.slowmode).toBeUndefined();
     expect(ch.nsfw).toBeUndefined();
   });
+
+  it("unwraps stringified JSON objects and drops empty/null items in categories & channels", () => {
+    const bp = validateBlueprint(
+      minimalRaw({
+        categories: [
+          {
+            name: "INFO",
+            channels: [
+              { name: "welcome", type: "text" },
+              '{"name":"rules","type":"text","emoji":"📜","topic":"Server guidelines"}',
+              "",
+              null,
+            ],
+          },
+          "",
+          null,
+        ],
+      })
+    );
+    expect(bp.categories).toHaveLength(1);
+    expect(bp.categories[0].channels.map((c) => c.name)).toEqual(["welcome", "rules"]);
+  });
 });
 
 describe("channelDisplayName", () => {

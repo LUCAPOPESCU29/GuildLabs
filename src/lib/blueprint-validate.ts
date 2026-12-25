@@ -176,6 +176,46 @@ function dedupeChannels(channels: NormChannel[]): Channel[] {
   return out;
 }
 
+/** Unwrap stringified JSON objects and drop non-object junk inside model arrays. */
+function cleanObjectArray(val: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(val)) return [];
+  const out: Record<string, unknown>[] = [];
+  for (let item of val) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try {
+          item = JSON.parse(trimmed);
+        } catch {
+          continue;
+        }
+      } else {
+        continue;
+      }
+    }
+    if (item && typeof item === "object" && !Array.isArray(item)) {
+      out.push(item as Record<string, unknown>);
+    }
+  }
+  return out;
+}
+
+function sanitizeRawBlueprint(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...obj };
+  if (Array.isArray(obj.categories)) {
+    out.categories = cleanObjectArray(obj.categories).map((cat) => ({
+      ...cat,
+      ...(Array.isArray(cat.channels) ? { channels: cleanObjectArray(cat.channels) } : {}),
+    }));
+  }
+  if (Array.isArray(obj.roles)) {
+    out.roles = cleanObjectArray(obj.roles);
+  }
+  return out;
+}
+
 /**
  * Coerce + repair raw model output into a deploy-ready Blueprint. Throws
  * `BlueprintInvalid` only when the structure can't be salvaged into something
@@ -184,7 +224,7 @@ function dedupeChannels(channels: NormChannel[]): Channel[] {
 export function validateBlueprint(raw: unknown): Blueprint {
   let norm: Norm;
   try {
-    norm = blueprintSchema.cast(raw, { stripUnknown: true }) as Norm;
+    norm = blueprintSchema.cast(sanitizeRawBlueprint(raw), { stripUnknown: true }) as Norm;
   } catch (e) {
     throw new BlueprintInvalid(
       e instanceof Error ? e.message : "Blueprint failed to parse."
