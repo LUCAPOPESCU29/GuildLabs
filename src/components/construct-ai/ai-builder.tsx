@@ -11,7 +11,7 @@ import { TosGate, hasAcceptedTos } from "./tos-gate";
 import { ClarifyChat } from "./clarify-chat";
 import { AiResult } from "./ai-result";
 import { Typewriter, ShimmerLine } from "./magic";
-import type { GenerateOk } from "@/app/api/construct/generate/route";
+import type { GenerateOk, OfflineReason } from "@/app/api/construct/generate/route";
 import type { ConstructError } from "@/lib/construct-ai";
 
 type Phase = "describe" | "tos" | "clarify" | "generating" | "result" | "error";
@@ -23,6 +23,7 @@ export function AiBuilder() {
   const [answers, setAnswers] = React.useState<AiAnswer[]>([]);
   const [blueprint, setBlueprint] = React.useState<Blueprint | null>(null);
   const [source, setSource] = React.useState<"ai" | "offline">("ai");
+  const [offlineReason, setOfflineReason] = React.useState<OfflineReason | undefined>(undefined);
   const [errorMsg, setErrorMsg] = React.useState("");
   const runToken = React.useRef(0);
   const handoffRef = React.useRef(false);
@@ -44,6 +45,7 @@ export function AiBuilder() {
           /* eslint-disable react-hooks/set-state-in-effect -- one-time handoff */
           setBlueprint(h.blueprint);
           setSource(h.source === "offline" ? "offline" : "ai");
+          setOfflineReason(h.offlineReason);
           setPhase("result");
           /* eslint-enable react-hooks/set-state-in-effect */
           return;
@@ -74,6 +76,7 @@ export function AiBuilder() {
         if ("ok" in data && data.ok) {
           setBlueprint(data.blueprint);
           setSource(data.source === "offline" ? "offline" : "ai");
+          setOfflineReason(data.offlineReason);
           setPhase("result");
         } else {
           setErrorMsg(("error" in data && data.error) || "Couldn't generate a blueprint.");
@@ -149,7 +152,12 @@ export function AiBuilder() {
 
         {phase === "result" && blueprint && (
           <motion.div key="result" {...fade} className="max-w-3xl">
-            <AiResult initial={blueprint} source={source} onRestart={reset} />
+            <AiResult
+              initial={blueprint}
+              source={source}
+              offlineReason={offlineReason}
+              onRestart={reset}
+            />
           </motion.div>
         )}
 

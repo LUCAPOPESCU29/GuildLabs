@@ -192,4 +192,35 @@ describe("groq key pool", () => {
     expect(groqPoolStatus().gemini.cooling).toBe(1);
     expect(groqPoolStatus().gemini.dead).toBe(0);
   });
+
+  it("drops a key that returns 400 organization_restricted and rotates to a healthy key", async () => {
+    process.env.GROQ_API_KEYS = [K1, K2].join(",");
+    const calls = mockGroq((key) =>
+      key === K1
+        ? { status: 400, body: '{"error":{"code":"organization_restricted","message":"org restricted"}}' }
+        : { status: 200, body: okBody }
+    );
+    const { callGroq, groqPoolStatus } = await loadGroq();
+    await expect(callGroq([{ role: "user", content: "hi" }], { json: true })).resolves.toContain(
+      "ok"
+    );
+    expect(calls).toEqual([K1, K2]);
+    expect(groqPoolStatus().dead).toBe(1);
+  });
+
+  it("retries on 400 json_validate_failed instead of failing fast", async () => {
+    process.env.GROQ_API_KEYS = [K1, K2].join(",");
+    let attempts = 0;
+    const calls = mockGroq(() => {
+      attempts++;
+      return attempts === 1
+        ? { status: 400, body: '{"error":{"code":"json_validate_failed","message":"Failed to generate JSON"}}' }
+        : { status: 200, body: okBody };
+    });
+    const { callGroq } = await loadGroq();
+    await expect(callGroq([{ role: "user", content: "hi" }], { json: true })).resolves.toContain(
+      "ok"
+    );
+    expect(calls).toEqual([K1, K1]);
+  });
 });

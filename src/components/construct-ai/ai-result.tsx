@@ -12,6 +12,7 @@ import {
   Loader2,
 } from "lucide-react";
 import type { Blueprint } from "@/lib/blueprint";
+import type { OfflineReason } from "@/app/api/construct/generate/route";
 import { aiBlueprintToDeployJSON } from "@/lib/construct-deploy";
 import { Button } from "@/components/ui/button";
 import { DeployDialog } from "@/components/deploy-dialog";
@@ -50,10 +51,12 @@ function Stat({ value, label }: { value: number; label: string }) {
 export function AiResult({
   initial,
   source,
+  offlineReason,
   onRestart,
 }: {
   initial: Blueprint;
   source: "ai" | "offline";
+  offlineReason?: OfflineReason;
   onRestart: () => void;
 }) {
   const [bp, setBp] = React.useState<Blueprint>(initial);
@@ -98,8 +101,19 @@ export function AiResult({
           <p className="mt-3 rounded-xl bg-muted/60 p-3 text-sm text-foreground/90">{initial.mixNote}</p>
           {source === "offline" && (
             <p className="mt-3 rounded-xl border border-coral/30 bg-coral/10 p-3 text-xs text-foreground/80">
-              This draft was generated offline (no <code className="font-mono">GROQ_API_KEY</code> set).
-              It&apos;s a real, editable blueprint — add a key to get fully AI-tailored results.
+              {offlineReason === "not_configured" ? (
+                <>
+                  This draft was generated offline (no <code className="font-mono">GROQ_API_KEY</code>{" "}
+                  set). It&apos;s a real, editable blueprint — add a key to get fully AI-tailored
+                  results.
+                </>
+              ) : (
+                <>
+                  The AI builder was temporarily busy, so this draft was generated with our offline
+                  template engine. It&apos;s a real, editable blueprint — or hit Start over to try
+                  AI generation again.
+                </>
+              )}
             </p>
           )}
           <div className="mt-4 grid grid-cols-4 gap-2">

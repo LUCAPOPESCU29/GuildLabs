@@ -32,11 +32,22 @@ export type GroqErrorKind = "not_configured" | "timeout" | "upstream" | "rate_li
 export class GroqError extends Error {
   kind: GroqErrorKind;
   status?: number;
-  constructor(kind: GroqErrorKind, message: string, status?: number) {
+  /** True when the error is a transient model/JSON sampling failure worth retrying. */
+  retryable?: boolean;
+  /** True when this specific key/org was rejected and should be skipped. */
+  keyRejected?: boolean;
+  constructor(
+    kind: GroqErrorKind,
+    message: string,
+    status?: number,
+    opts?: { retryable?: boolean; keyRejected?: boolean }
+  ) {
     super(message);
     this.name = "GroqError";
     this.kind = kind;
     this.status = status;
+    this.retryable = opts?.retryable;
+    this.keyRejected = opts?.keyRejected;
   }
 }
 
@@ -195,9 +206,9 @@ async function once(
       model: MODEL,
       messages,
       temperature: 0.7,
-      max_tokens: 2400,
+      max_tokens: 3500,
       // MODEL is a reasoning model: without this, reasoning burns ~1200 of the
-      // 2400 output tokens and can truncate the JSON mid-object.
+      // output tokens and can truncate the JSON mid-object.
       reasoning_effort: "low",
       ...(json ? { response_format: { type: "json_object" } } : {}),
     }),
@@ -214,10 +225,29 @@ async function once(
       applyOrgCooldown(key, body, until);
       throw new GroqError("rate_limited", `Key rate-limited for ${Math.round(ms / 1000)}s`, 429);
     }
-    if (res.status === 401 || res.status === 403) {
-      // An invalid or revoked key will never recover — stop using it.
+    if (
+      res.status === 401 ||
+      res.status === 403 ||
+      (res.status === 400 &&
+        /organization_restricted|invalid_api_key|api_key_invalid|account_deactivated|suspended/i.test(
+          body
+        ))
+    ) {
+      // An invalid, revoked, or restricted key will never recover — stop using it.
       stateFor(key).dead = true;
-      throw new GroqError("upstream", `Groq rejected a key (${res.status})`, res.status);
+      throw new GroqError("upstream", `Groq rejected a key (${res.status})`, res.status, {
+        keyRejected: true,
+      });
+    }
+    if (res.status === 400 && /json_validate_failed|failed_generation/i.test(body)) {
+      // Groq's server-side JSON validator rejects occasional model samples with 400.
+      // That's a sampling hiccup, not a malformed request — retry instead of failing fast.
+      throw new GroqError(
+        "upstream",
+        `Groq JSON validation failed (400): ${body.slice(0, 200)}`,
+        400,
+        { retryable: true }
+      );
     }
 
     throw new GroqError(
@@ -230,7 +260,8 @@ async function once(
   const data = (await res.json()) as {
     choices?: { message?: { content?: string } }[];
   };
-  const content = data.choices?.[0]?.message?.content;
+  const raw = data.choices?.[0]?.message?.content;
+  const content = raw ? (json ? stripJsonFences(raw) : raw) : "";
   if (!content) throw new GroqError("upstream", "Groq returned an empty response.");
   return content;
 }
@@ -393,12 +424,15 @@ async function callPool(
       lastError = e;
 
       if (e instanceof GroqError && e.kind === "rate_limited") continue; // next key
-      if (e instanceof GroqError && (e.status === 401 || e.status === 403)) continue;
+      if (e instanceof GroqError && (e.keyRejected || e.status === 401 || e.status === 403))
+        continue;
 
       // Transient: one retry on this same key before rotating.
       const transient =
         e instanceof GroqError &&
-        (e.kind === "timeout" || (e.kind === "upstream" && (e.status ?? 500) >= 500));
+        (e.kind === "timeout" ||
+          e.retryable ||
+          (e.kind === "upstream" && (e.status ?? 500) >= 500));
       if (transient) {
         try {
           const out = await attemptWith(fn, messages, json, key);
@@ -456,7 +490,11 @@ export async function callGroq(
       groqError = e;
       // Don't fall over on a deterministic 400 bad-request from Groq.
       const isBadRequest =
-        e instanceof GroqError && e.kind === "upstream" && e.status === 400;
+        e instanceof GroqError &&
+        e.kind === "upstream" &&
+        e.status === 400 &&
+        !e.retryable &&
+        !e.keyRejected;
       if (geminiKeys.length === 0 || isBadRequest) {
         throw e;
       }
